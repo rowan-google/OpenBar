@@ -117,6 +117,8 @@ type application struct {
 	found      foundCache
 	priced     map[string]time.Time // when the results' prices were asked for
 	dayOpens   map[string]dayOpen   // Binance's markets' prices as the day began, by symbol
+	ext        map[string]extState  // US stocks' pre-market and after-hours prices, by symbol
+	paper      paperForm            // the live paper trading bar's order being made
 
 	searchIdx         int
 	searchReveal      bool
@@ -237,6 +239,7 @@ type application struct {
 	copyImage     func(png []byte) error
 	saveImage     func(name string, png []byte) (string, error)
 	saveCSV       func(name string, data []byte) (string, error)
+	syncer        syncer
 }
 
 func newApplication(set settings, file string, bin market.Binance, post func(func())) *application {
@@ -245,7 +248,7 @@ func newApplication(set settings, file string, bin market.Binance, post func(fun
 	a := &application{
 		bin: bin, yahoo: market.Yahoo{HTTP: bin.HTTP}, east: market.Eastmoney{HTTP: bin.HTTP},
 		tq: tq, post: post, file: file, set: set,
-		usFound: map[string][]market.Instrument{}, usNames: map[string]string{}, priced: map[string]time.Time{}, dayOpens: map[string]dayOpen{},
+		usFound: map[string][]market.Instrument{}, usNames: map[string]string{}, priced: map[string]time.Time{}, dayOpens: map[string]dayOpen{}, ext: map[string]extState{},
 		zhFound: map[string][]market.Instrument{}, zhNames: map[string]string{},
 		usFetch:       func(ctx context.Context) ([]byte, error) { return market.USList(ctx, bin.HTTP) },
 		spawn:         func(f func()) { go f() },
@@ -300,6 +303,7 @@ func (a *application) start() {
 	a.spawn(a.syncClock)
 	a.watchUpdates()
 	a.watchScripts()
+	a.watchSync()
 	if a.set.LocalAPI {
 		a.syncLocalAPI()
 	}
@@ -319,16 +323,7 @@ func (a *application) shutdown() {
 // dialog is open the chart is saved as it was: what the dialog shows is
 // 确认's to keep.
 func (a *application) save() {
-	a.set.Charts = make([]chartSettings, len(a.cells))
-	for i, c := range a.cells {
-		a.set.Charts[i] = c.saved()
-	}
-	a.set.Active = a.active
-	s := a.set
-	if a.editing {
-		s.Chart = a.before
-	}
-	if err := saveSettings(a.file, s); err != nil {
+	if err := saveSettings(a.file, a.current()); err != nil {
 		a.saveErr = err.Error()
 		if !a.saveRetry {
 			a.saveRetry = true
@@ -345,6 +340,21 @@ func (a *application) save() {
 		return
 	}
 	a.saveErr = ""
+	a.pushSoon()
+}
+
+// current are the settings to keep, the charts' as they are.
+func (a *application) current() settings {
+	a.set.Charts = make([]chartSettings, len(a.cells))
+	for i, c := range a.cells {
+		a.set.Charts[i] = c.saved()
+	}
+	a.set.Active = a.active
+	s := a.set
+	if a.editing {
+		s.Chart = a.before
+	}
+	return s
 }
 
 // open shows sym in bars of iv, keeping the zoom; the bars come from the
@@ -462,7 +472,7 @@ func (a *application) feed(ctx context.Context, f *sharedFeed, feed market.Feed,
 					a.addBars([]market.Bar{bar})
 					liveBars = a.live()
 				})
-				a.checkAlerts(sym, bar.C)
+				a.onPrice(sym, bar.C)
 				if len(liveBars) > 0 {
 					a.checkIndicatorAlerts(sym, iv, liveBars, closed)
 				}
@@ -667,7 +677,7 @@ func (a *application) follow(ctx context.Context, feed market.Feed, list []strin
 			a.post(func() {
 				maps.Copy(a.quotes, batch)
 				for _, t := range batch {
-					a.checkAlerts(t.Symbol, t.Last)
+					a.onPrice(t.Symbol, t.Last)
 				}
 			})
 		}
@@ -998,7 +1008,7 @@ func (a *application) feedOf(sym string) market.Feed {
 func (a *application) barFeed(sym string) market.Feed {
 	if market.IsYahoo(sym) {
 		y := a.yahoo
-		y.RTH = a.set.FuturesRTH
+		y.RTH, y.ETH = a.set.FuturesRTH, a.set.StocksETH
 		return y
 	}
 	return a.feedOf(sym)
